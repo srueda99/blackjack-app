@@ -1,10 +1,3 @@
-"""🌐 API del CASINO GRAND RAUDER — ejecuta: uvicorn api:app --reload
-
-Expone cada opción del juego de terminal como un endpoint, usando EXACTAMENTE la misma
-lógica (game.py). Los mensajes que la terminal imprimiría se devuelven en "messages".
-Documentación interactiva en /docs. Cada mano terminada se guarda en PostgreSQL (ver db.py).
-"""
-
 import io
 import threading
 import uuid
@@ -125,9 +118,8 @@ def require_round():
         raise HTTPException(409, "No hay una ronda en curso. Usa POST /round para repartir.")
 
 
-# ============================================================================
-# Endpoints
-# ============================================================================
+# ENDPOINTS
+
 @app.get("/health", tags=["Sistema"])
 def health():
     return {"status": "ok"}
@@ -200,7 +192,7 @@ def new_round(tasks: BackgroundTasks):
             raise HTTPException(409, " ".join(messages))
         round_no += 1
         _, messages = run(game.start_round)
-        if not game.round_active:  # Blackjack: la ronda termina al repartir
+        if not game.round_active:
             tasks.add_task(db.save_hands, finished_rows())
         return table(messages)
 
@@ -211,13 +203,10 @@ def make_move(move, tasks):
         ok, messages = run(game.play_move, move)
         if not ok:
             raise HTTPException(400, " ".join(messages))
-
-        # Avanza a la siguiente mano; si no quedan, juega la casa y liquida
         def advance():
             if not game.next_hand():
                 game.finish_round()
                 print("\n\nLa partida ha terminado")
-
         _, more = run(advance)
         if not game.round_active:
             tasks.add_task(db.save_hands, finished_rows())
