@@ -1,16 +1,17 @@
 import io
-import threading
 import uuid
 from contextlib import asynccontextmanager, redirect_stdout
 from typing import Literal
 
+import redis
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Query
+from fastapi.responses import JSONResponse
 
 import db
 import internal
+import state
 import ui
 from config import BET, BLACKJACK_PAYOUT
-from game import Blackjack
 
 
 @asynccontextmanager
@@ -23,12 +24,12 @@ async def lifespan(app):
 app = FastAPI(title="♥️♣️ CASINO GRAND RAUDER ♦️♠️", description="Blackjack como API", lifespan=lifespan)
 app.include_router(internal.router)
 
-# Una sola partida en memoria; el lock evita que dos peticiones jueguen a la vez
-game = Blackjack()
-game_over = False
-game_id = uuid.uuid4()
-round_no = 0
-lock = threading.Lock()
+
+# Si Redis falla (o no se consigue el lock a tiempo) la partida no se puede leer ni guardar
+@app.exception_handler(redis.RedisError)
+def redis_error(request, exc):
+    state.log.error("Fallo al usar Redis: %s", exc)
+    return JSONResponse({"detail": "No se pudo acceder al estado de la partida. Intenta de nuevo."}, status_code=503)
 
 
 # FUNCTION - Ejecuta una acción del juego capturando lo que imprime
@@ -46,7 +47,8 @@ def card_json(card):
 
 
 # FUNCTION - Jugadas permitidas para la mano actual
-def legal_moves():
+def legal_moves(s):
+    game = s.game
     if not game.round_active:
         return []
     hand = game.current_hand()
@@ -62,7 +64,8 @@ def legal_moves():
 
 
 # FUNCTION - Estado de la mesa (equivale a ui.show_cards)
-def table(messages=()):
+def table(s, messages=()):
+    game = s.game
     house = game.house.cards
     if game.house_revealed:
         house_json = {"cards": [card_json(c) for c in house], "value": game.house.value, "hidden_cards": 0}
@@ -71,7 +74,7 @@ def table(messages=()):
                       "hidden_cards": len(house[1:])}
     return {
         "round_active": game.round_active,
-        "game_over": game_over,
+        "game_over": s.game_over,
         "current_hand": game.current if game.round_active else None,
         "hands": [{
             "cards": [card_json(c) for c in h.cards],
@@ -81,19 +84,20 @@ def table(messages=()):
             "result": h.result,
         } for h in game.hands],
         "house": house_json,
-        "options": legal_moves(),
+        "options": legal_moves(s),
         "user_money": ui.money(game.user_money),
         "messages": list(messages),
     }
 
 
 # FUNCTION - Filas para la BD con las manos de la ronda recién terminada
-def finished_rows():
+def finished_rows(s):
+    game = s.game
     net = {"blackjack": BLACKJACK_PAYOUT, "win": 1, "push": 0, "surrender": -0.5, "loss": -1}
     house = "  ".join(str(c) for c in game.house.cards)
     return [{
-        "game_id": game_id,
-        "round_no": round_no,
+        "game_id": uuid.UUID(s.game_id),
+        "round_no": s.round_no,
         "hand_no": i + 1,
         "player_cards": str(h),
         "player_value": h.value,
@@ -107,14 +111,14 @@ def finished_rows():
 
 
 # FUNCTION - Verificaciones de estado
-def require_playing():
-    if game_over:
+def require_playing(s):
+    if s.game_over:
         raise HTTPException(409, "El juego terminó. Usa PUT /game para empezar uno nuevo.")
 
 
-def require_round():
-    require_playing()
-    if not game.round_active:
+def require_round(s):
+    require_playing(s)
+    if not s.game.round_active:
         raise HTTPException(409, "No hay una ronda en curso. Usa POST /round para repartir.")
 
 
@@ -122,7 +126,7 @@ def require_round():
 
 @app.get("/health", tags=["Sistema"])
 def health():
-    return {"status": "ok"}
+    return {"status": "ok", "state_store": state.store.kind}
 
 
 @app.get("/help", tags=["Sistema"], summary="ayuda: opciones disponibles")
@@ -151,66 +155,60 @@ def help_():
 
 @app.put("/game", tags=["Juego"], summary="Nuevo juego (reinicia todo)")
 def new_game():
-    global game, game_over, game_id, round_no
-    with lock:
-        game = Blackjack()
-        game_over = False
-        game_id = uuid.uuid4()
-        round_no = 0
-        return {"message": "🎰 ¡Bienvenido al Blackjack!", "game_id": game_id, "bet": BET, **game.balance()}
+    with state.session() as s:
+        s.reset()
+        return {"message": "🎰 ¡Bienvenido al Blackjack!", "game_id": s.game_id, "bet": BET, **s.game.balance()}
 
 
 @app.post("/game/exit", tags=["Juego"], summary="salir: termina el juego")
 def exit_game(tasks: BackgroundTasks):
-    global game_over
-    with lock:
-        require_playing()
+    with state.session() as s:
+        require_playing(s)
         messages = []
-        if game.round_active:
-            _, messages = run(game.forfeit)
-            tasks.add_task(db.save_hands, finished_rows())
-        game_over = True
+        if s.game.round_active:
+            _, messages = run(s.game.forfeit)
+            tasks.add_task(db.save_hands, finished_rows(s))
+        s.game_over = True
         return {"message": "👋 ¡Gracias por jugar en el CASINO GRAND RAUDER!", "messages": messages,
-                "summary": game.summary(), "balance": game.balance()}
+                "summary": s.game.summary(), "balance": s.game.balance()}
 
 
 @app.get("/round", tags=["Ronda"], summary="Ver la mesa")
 def get_round():
-    with lock:
-        return table()
+    with state.session(write=False) as s:
+        return table(s)
 
 
 @app.post("/round", tags=["Ronda"], summary="Repartir una ronda nueva")
 def new_round(tasks: BackgroundTasks):
-    global round_no
-    with lock:
-        require_playing()
-        if game.round_active:
+    with state.session() as s:
+        require_playing(s)
+        if s.game.round_active:
             raise HTTPException(409, "Ya hay una ronda en curso. Termínala antes de repartir otra.")
-        can_bet, messages = run(game.can_bet)
+        can_bet, messages = run(s.game.can_bet)
         if not can_bet:
             raise HTTPException(409, " ".join(messages))
-        round_no += 1
-        _, messages = run(game.start_round)
-        if not game.round_active:
-            tasks.add_task(db.save_hands, finished_rows())
-        return table(messages)
+        s.round_no += 1
+        _, messages = run(s.game.start_round)
+        if not s.game.round_active:
+            tasks.add_task(db.save_hands, finished_rows(s))
+        return table(s, messages)
 
 
 def make_move(move, tasks):
-    with lock:
-        require_round()
-        ok, messages = run(game.play_move, move)
+    with state.session() as s:
+        require_round(s)
+        ok, messages = run(s.game.play_move, move)
         if not ok:
             raise HTTPException(400, " ".join(messages))
         def advance():
-            if not game.next_hand():
-                game.finish_round()
+            if not s.game.next_hand():
+                s.game.finish_round()
                 print("\n\nLa partida ha terminado")
         _, more = run(advance)
-        if not game.round_active:
-            tasks.add_task(db.save_hands, finished_rows())
-        return table(messages + more)
+        if not s.game.round_active:
+            tasks.add_task(db.save_hands, finished_rows(s))
+        return table(s, messages + more)
 
 
 @app.post("/round/hit", tags=["Ronda"], summary="hit (h): pedir carta")
@@ -240,19 +238,20 @@ def surrender(tasks: BackgroundTasks):
 
 @app.get("/balance", tags=["Información"], summary="balance")
 def balance():
-    with lock:
-        return game.balance()
+    with state.session(write=False) as s:
+        return s.game.balance()
 
 
 @app.get("/summary", tags=["Información"], summary="resumen")
 def summary():
-    with lock:
-        return game.summary()
+    with state.session(write=False) as s:
+        return s.game.summary()
 
 
 @app.get("/deck", tags=["Información"], summary="mazo: cartas que faltan por salir")
 def deck():
-    with lock:
+    with state.session(write=False) as s:
+        game = s.game
         unseen = game.unseen_cards()
         return {"total": len(unseen), "includes_house_hidden_card": not game.house_revealed and len(game.house.cards) > 1,
                 "cards": ui.deck_counts(unseen)}
@@ -260,10 +259,10 @@ def deck():
 
 @app.get("/prob", tags=["Información"], summary="prob X: probabilidades de la próxima carta")
 def prob(x: str | None = None):
-    with lock:
-        require_round()
+    with state.session(write=False) as s:
+        require_round(s)
         try:
-            p = game.probabilities(game.current_hand(), x)
+            p = s.game.probabilities(s.game.current_hand(), x)
         except ValueError as e:
             raise HTTPException(400, str(e))
         total = p["total"]
@@ -280,9 +279,11 @@ def bd(filter_game_id: uuid.UUID | None = Query(None, alias="game_id"),
        limit: int = Query(20, ge=1, le=500)):
     if not db.enabled():
         raise HTTPException(503, "La base de datos no está configurada (falta DB_HOST).")
+    with state.session(write=False) as s:
+        current_game_id = s.game_id
     try:
         data = db.query_hands(filter_game_id, result, limit)
-        return {**db.status(), "current_game_id": game_id, **data}
+        return {**db.status(), "current_game_id": current_game_id, **data}
     except Exception:
         db.log.exception("Fallo al consultar la base de datos")
         raise HTTPException(503, "No se pudo consultar la base de datos. Revisa los logs del servidor.")

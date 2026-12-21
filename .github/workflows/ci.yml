@@ -1,0 +1,161 @@
+name: "App CI (Blackjack)"
+
+on:
+  push:
+    branches:
+      - "main"
+
+# Retrieve JWT from GitHub
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION: us-east-2
+  IMAGE_NAME: blackjack
+
+jobs:
+  build-image:
+    runs-on: ubuntu-latest
+    steps:
+      # Checkout code
+      - name: Checkout
+        uses: actions/checkout@v7
+      # Setup builder
+      - name: Setup Buildx
+        uses: docker/setup-buildx-action@v4
+      # Authenticate AWS with OIDC
+      - name: Configure AWS Credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: arn:aws:iam::010258905019:role/github-blackjack-app
+          aws-region: ${{ env.AWS_REGION }}
+      # Login to ECR
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+      # Get commit ID
+      - name: Get ID and Image URI
+        run: |
+          COMMIT_ID=${GITHUB_SHA::7}
+          IMAGE_URI="${{ steps.login-ecr.outputs.registry }}/${{ env.IMAGE_NAME }}:${COMMIT_ID}"
+          echo "REPOSITORY=${{ steps.login-ecr.outputs.registry }}/${{ env.IMAGE_NAME }}" >> $GITHUB_ENV
+          echo "COMMIT_ID=${COMMIT_ID}" >> $GITHUB_ENV
+          echo "IMAGE_URI=${IMAGE_URI}" >> $GITHUB_ENV
+      # Build image locally
+      - name: Build Image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          load: true
+          tags: ${{ env.IMAGE_URI }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      # Security scan
+      - name: Security Scan (Trivy)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: ${{ env.IMAGE_URI }}
+          format: "table"
+          exit-code: "1"
+          ignore-unfixed: true
+          vuln-type: "os,library"
+          severity: "CRITICAL,HIGH"
+      # Push image to ECR
+      - name: Push to ECR
+        if: success()
+        run: docker push ${{ env.IMAGE_URI }}
+      # Generate GitHub App token
+      - name: Generate GitHub App Token
+        id: app_token
+        env:
+          GITHUB_APP_KEY: ${{ secrets.GH_APP_KEY }}
+          GITHUB_APP_ID: ${{ secrets.GH_APP_ID }}
+          TARGET_REPO: srueda99/blackjack-deploy
+        run: |
+          set -euo pipefail
+
+          b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+          now=$(date +%s)
+          header=$(printf '{"alg":"RS256","typ":"JWT"}' | b64url)
+          payload=$(printf '{"iat":%d,"exp":%d,"iss":"%s"}' "$((now - 60))" "$((now + 540))" "$GITHUB_APP_ID" | b64url)
+
+          key_file=$(mktemp)
+          printf '%s\n' "$GITHUB_APP_KEY" > "$key_file"
+          trap 'rm -f "$key_file"' EXIT
+
+          sig=$(printf '%s.%s' "$header" "$payload" | openssl dgst -sha256 -sign "$key_file" | b64url)
+          jwt="${header}.${payload}.${sig}"
+
+          installation_id=$(curl -fsSL \
+            -H "Authorization: Bearer ${jwt}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${TARGET_REPO}/installation" \
+            | jq -r '.id')
+
+          app_token=$(curl -fsSL -X POST \
+            -H "Authorization: Bearer ${jwt}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/app/installations/${installation_id}/access_tokens" \
+            | jq -r '.token')
+
+          echo "::add-mask::$app_token"
+          echo "token=$app_token" >> "$GITHUB_OUTPUT"
+      # Checkout CD repository
+      - name: Checkout CD Repository
+        uses: actions/checkout@v7
+        with:
+          repository: srueda99/blackjack-deploy
+          token: ${{ steps.app_token.outputs.token }}
+          path: kubernetes
+      # Update values
+      - name: Update Values
+        run: |
+          yq -i '.image.repository = "'"${{ env.REPOSITORY }}"'"' kubernetes/blackjack/values-eks.yaml
+          yq -i '.image.tag = "'"${{ env.COMMIT_ID }}"'"' kubernetes/blackjack/values-eks.yaml
+      # Commit changes
+      - name: Commit changes
+        env:
+          TOKEN: ${{ steps.app_token.outputs.token }}
+          TARGET_REPO: srueda99/blackjack-deploy
+          BRANCH_NAME: feature/cd-update-image
+          BASE_BRANCH: dev
+        run: |
+          cd kubernetes
+
+          if [ -z "$(git status --porcelain)" ]; then
+            echo "No changes in kubernetes/blackjack/values-eks.yaml."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w 0)"
+
+          git switch -C "$BRANCH_NAME"
+          git add blackjack/values-eks.yaml
+          git commit -m "chore: update DB_HOST for EKS"
+          git -c http.extraheader="$auth_header" push --force-with-lease -u origin "$BRANCH_NAME"
+
+          EXISTING_PR=$(GH_TOKEN="$TOKEN" gh pr list \
+            -R "$TARGET_REPO" \
+            --head "$BRANCH_NAME" \
+            --base "$BASE_BRANCH" \
+            --state open \
+            --json number \
+            --jq '.[0].number // empty')
+
+          if [ -n "$EXISTING_PR" ]; then
+            GH_TOKEN="$TOKEN" gh pr edit "$EXISTING_PR" \
+              -R "$TARGET_REPO" \
+              --title "chore: update DB_HOST for EKS" \
+              --body "Automated DB_HOST update from Terraform outputs."
+          else
+            GH_TOKEN="$TOKEN" gh pr create \
+              -R "$TARGET_REPO" \
+              --base "$BASE_BRANCH" \
+              --head "$BRANCH_NAME" \
+              --title "chore: update DB_HOST for EKS" \
+              --body "Automated DB_HOST update from Terraform outputs."
+          fi

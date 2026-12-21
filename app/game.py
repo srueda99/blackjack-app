@@ -25,6 +25,37 @@ class Blackjack:
         self.house_revealed = False
         self.round_active = False
 
+    # FUNCTION - Convierte la partida completa a un dict JSON (para guardarla fuera de memoria)
+    def to_dict(self):
+        return {
+            "user_money": self.user_money,
+            "house_money": self.house_money,
+            "total_hands": self.total_hands,
+            "total_wins": self.total_wins,
+            "total_losses": self.total_losses,
+            "total_pushes": self.total_pushes,
+            "total_surrenders": self.total_surrenders,
+            "total_blackjacks": self.total_blackjacks,
+            "shoe": self.shoe.to_dict(),
+            "hands": [h.to_dict() for h in self.hands],
+            "house": self.house.to_dict(),
+            "current": self.current,
+            "house_revealed": self.house_revealed,
+            "round_active": self.round_active,
+        }
+
+    # FUNCTION - Restaura una partida desde un dict JSON
+    @classmethod
+    def from_dict(cls, data):
+        game = cls.__new__(cls)
+        for key in ("user_money", "house_money", "total_hands", "total_wins", "total_losses", "total_pushes",
+                    "total_surrenders", "total_blackjacks", "current", "house_revealed", "round_active"):
+            setattr(game, key, data[key])
+        game.shoe = Shoe.from_dict(data["shoe"])
+        game.hands = [Hand.from_dict(h) for h in data["hands"]]
+        game.house = Hand.from_dict(data["house"])
+        return game
+
     # FUNCTION - Inicia la partida
     def play(self):
         ui.banner(self)

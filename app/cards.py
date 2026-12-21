@@ -23,6 +23,13 @@ class Card:
     # Imprime la carta
     def __str__(self):
         return f"{self.rank}{SUIT_ICONS[self.suit]}"
+    # Convierte la carta a una lista JSON
+    def to_list(self):
+        return [self.rank, self.suit]
+    # Crea una carta desde una lista JSON
+    @classmethod
+    def from_list(cls, data):
+        return cls(data[0], data[1])
 
 # CLASS - Mazo
 class Shoe:
@@ -47,6 +54,16 @@ class Shoe:
     # Verifica si es necesario barajar
     def needs_shuffle(self, threshold):
         return len(self.cards) < threshold * self.stacks * len(SUITS) * len(RANKS)
+    # Convierte el mazo a un dict JSON
+    def to_dict(self):
+        return {"stacks": self.stacks, "cards": [c.to_list() for c in self.cards]}
+    # Restaura un mazo desde un dict JSON (sin barajar)
+    @classmethod
+    def from_dict(cls, data):
+        shoe = cls.__new__(cls)
+        shoe.stacks = data["stacks"]
+        shoe.cards = [Card.from_list(c) for c in data["cards"]]
+        return shoe
 
 # CLASS - Mano
 class Hand:
@@ -82,6 +99,20 @@ class Hand:
     # Imprime la mano
     def __str__(self):
         return "  ".join(str(c) for c in self.cards)
+    # Convierte la mano a un dict JSON
+    def to_dict(self):
+        return {"cards": [c.to_list() for c in self.cards], "bet": self.bet, "done": self.done,
+                "from_split": self.from_split, "surrendered": self.surrendered, "result": self.result}
+    # Restaura una mano desde un dict JSON
+    @classmethod
+    def from_dict(cls, data):
+        hand = cls(data["bet"])
+        hand.cards = [Card.from_list(c) for c in data["cards"]]
+        hand.done = data["done"]
+        hand.from_split = data["from_split"]
+        hand.surrendered = data["surrendered"]
+        hand.result = data["result"]
+        return hand
 
 # FUNCTION - Mano actual
 def hand_value(cards):
