@@ -135,7 +135,7 @@ jobs:
 
           git switch -C "$BRANCH_NAME"
           git add blackjack/values-eks.yaml
-          git commit -m "chore: update DB_HOST for EKS"
+          git commit -m "[SRC] Update image tag"
           git -c http.extraheader="$auth_header" push --force-with-lease -u origin "$BRANCH_NAME"
 
           EXISTING_PR=$(GH_TOKEN="$TOKEN" gh pr list \
@@ -149,13 +149,13 @@ jobs:
           if [ -n "$EXISTING_PR" ]; then
             GH_TOKEN="$TOKEN" gh pr edit "$EXISTING_PR" \
               -R "$TARGET_REPO" \
-              --title "chore: update DB_HOST for EKS" \
-              --body "Automated DB_HOST update from Terraform outputs."
+              --title "[SRC] Update image tag" \
+              --body "Automated image tag update from ECR."
           else
             GH_TOKEN="$TOKEN" gh pr create \
               -R "$TARGET_REPO" \
               --base "$BASE_BRANCH" \
               --head "$BRANCH_NAME" \
-              --title "chore: update DB_HOST for EKS" \
-              --body "Automated DB_HOST update from Terraform outputs."
+              --title "[SRC] Update image tag" \
+              --body "Automated image tag update from ECR."
           fi

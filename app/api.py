@@ -25,7 +25,6 @@ app = FastAPI(title="♥️♣️ CASINO GRAND RAUDER ♦️♠️", description
 app.include_router(internal.router)
 
 
-# Si Redis falla (o no se consigue el lock a tiempo) la partida no se puede leer ni guardar
 @app.exception_handler(redis.RedisError)
 def redis_error(request, exc):
     state.log.error("Fallo al usar Redis: %s", exc)
