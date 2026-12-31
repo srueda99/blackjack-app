@@ -15,11 +15,11 @@ python3 app/main.py
 Run the API:
 
 ```bash
-docker build -t blackjack:v1.1 .
+docker build -t blackjack:v1.0 .
 ```
 
 ```bash
-docker run --rm -p 8000:8000 blackjack:v1.1
+docker run --rm -p 8000:8000 blackjack:v1.0
 ```
 
 Then open `http://localhost:8000/docs`.
